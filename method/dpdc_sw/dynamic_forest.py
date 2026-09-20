@@ -410,4 +410,3 @@ class ExpirationAwareDynamicForest:
             raise AssertionError(
                 f"dynamic/rebuild connectivity mismatch: {actual_keys ^ expected_keys}"
             )
-

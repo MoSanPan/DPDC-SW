@@ -31,5 +31,5 @@ dependencies = [
 ]
 
 [tool.setuptools.packages.find]
-where = ["."]
+where = ["method"]
 include = ["dpdc_sw*"]

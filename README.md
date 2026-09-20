@@ -5,9 +5,10 @@ Clustering over Sliding Windows**. It continually releases grid-based cluster
 snapshots from a two-dimensional stream under event-level differential
 privacy.
 
-This repository contains only the algorithm implementation. Datasets,
-experimental baselines, parameter-search scripts, paper figures, and reported
-results are intentionally excluded.
+This repository provides the algorithm, a small synthetic CSV example, and
+instructions for preparing input streams. Full experimental datasets,
+baselines, parameter-search scripts, and paper results are not bundled.
+The examples demonstrate the interface; they do not reproduce the paper's results.
 
 ## Method overview
 
@@ -30,13 +31,18 @@ the histogram sensitivity is 1; with replacement adjacency, it is 2.
 
 ```text
 DPDC-SW/
-├── dpdc_sw/
-│   ├── config.py          # Public parameters and validation
-│   ├── model.py           # Private synopsis, hysteresis, releases, events
-│   ├── dynamic_forest.py  # EADF connectivity maintenance
-│   └── serialization.py   # Public release serialization
+├── dataset/
+│   ├── README.md          # Input format and data preparation
+│   └── synthetic.csv      # Tiny synthetic interface example
+├── method/
+│   └── dpdc_sw/
+│       ├── config.py          # Public parameters and validation
+│       ├── model.py           # Private synopsis, hysteresis, releases, events
+│       ├── dynamic_forest.py  # EADF connectivity maintenance
+│       └── serialization.py   # Public release serialization
 ├── examples/
-│   └── minimal_stream.py
+│   ├── minimal_stream.py  # Generated stream
+│   └── csv_stream.py      # CSV input
 ├── tests/
 │   └── test_core.py
 ├── LICENSE
@@ -48,7 +54,7 @@ DPDC-SW/
 DPDC-SW requires Python 3.10 or later.
 
 ```bash
-git clone <your-repository-url>
+git clone https://github.com/MoSanPan/DPDC-SW.git
 cd DPDC-SW
 python -m pip install -e .
 ```
@@ -87,6 +93,15 @@ Run the included demonstration with:
 ```bash
 python -m examples.minimal_stream
 ```
+
+Or run the included CSV example from the repository root:
+
+```bash
+python -m examples.csv_stream --input dataset/synthetic.csv
+```
+
+See [dataset/README.md](dataset/README.md) for the input contract.
+The import name remains `dpdc_sw`; install the package before running examples.
 
 ## Configuration notes
 

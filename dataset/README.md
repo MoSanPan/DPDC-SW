@@ -1,35 +1,41 @@
-# Datasets
+# Input data
 
-The included synthetic.csv is a hand-written interface example, not a paper
-benchmark. Real GeoLife and Foursquare-NYC records are not redistributed here.
-Obtain real data from their original providers and follow their access and
-redistribution terms.
+## Example stream
 
-## CSV format
-
-Use the header timestamp,x,y. Each row is one point; timestamp is an integer
-batch index. Rows must be ordered by timestamp. Coordinates must be finite and
-within the public spatial bounds configured for the method.
-
-Rows sharing a timestamp form one arrival batch. For this CSV example, use
-consecutive batch indices: missing timestamps are rejected rather than silently
-changing the window semantics. To represent empty batches, use the Python API
-and call model.step(timestamp, []).
-
-## Preparation
-
-For real data, choose a coordinate system and transform coordinates consistently.
-Choose batch duration, spatial bounds, grid size, and clustering parameters
-before processing private evaluation data. Do not infer public bounds from the
-private input in this example.
-
-The CSV example uses public bounds [0, 10] on both axes. Its parameter settings
-are for demonstrating input/output only and are not the paper's benchmark settings.
-
-Run from the repository root after installation:
+The small [synthetic.csv](synthetic.csv) demonstrates the streaming interface. It has three columns, `timestamp,x,y`. Use consecutive integer batch indices in ascending order and finite coordinates inside the example's public bounds of [0, 10] on both axes. To feed empty batches, call `model.step(timestamp, [])` through the Python API.
 
 ```bash
 python -m examples.csv_stream --input dataset/synthetic.csv
 ```
 
-Each output line contains one serialized public release in JSON format.
+## Synthetic benchmark
+
+The experiment runner generates its own stream of 25,056 events in 144 batches. A periodic bridge connects two persistent regions, and a third region appears temporarily. The runner can execute this benchmark without any external files.
+
+```bash
+python -m experiments.run_experiments --synthetic-only --seeds 10
+```
+
+## Foursquare check-ins
+
+Obtain the **NYC and Tokyo Check-in Dataset** from [Dingqi Yang's dataset page](https://sites.google.com/site/yangdingqi/home/foursquare-dataset). Follow the provider's terms and extract the original tab-separated files under this directory.
+
+```text
+dataset/
+  dataset_tsmc2014/
+    dataset_TSMC2014_NYC.txt
+    dataset_TSMC2014_TKY.txt
+```
+
+Keep the original UTC timestamps and column order. The benchmark uses 120 consecutive daily intervals starting at 00:00 UTC on April 4, 2012. It uses latitude as the first coordinate and longitude as the second. The initial intervals can be empty.
+
+| Stream | Latitude | Longitude | Records after filtering |
+| --- | --- | --- | ---: |
+| NYC | 40.49 to 40.92 | −74.27 to −73.68 | 137,657 |
+| TKY | 35.50 to 35.86 | 139.47 to 139.92 | 301,371 |
+
+These are public benchmark settings. Keep the original files local. The repository includes only aggregate results and the small interface example.
+
+Please cite the dataset authors when publishing results derived from these check-ins.
+
+D. Yang, D. Zhang, V. W. Zheng, and Z. Yu, “Modeling User Activity Preference by Leveraging User Spatial Temporal Characteristics in LBSNs,” *IEEE Transactions on Systems, Man, and Cybernetics: Systems*, vol. 45, no. 1, pp. 129–142, 2015.

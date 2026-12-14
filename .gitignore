@@ -11,3 +11,16 @@ dist/
 .vscode/
 .DS_Store
 
+# Keep local observations, replay caches and reruns outside version control.
+/dataset/dataset_tsmc2014/
+/dataset/*.txt
+/dataset/*.zip
+/dataset/*.csv
+!/dataset/synthetic.csv
+/results/*
+!/results/README.md
+!/results/exp*_summary.csv
+!/results/exp*_wilcoxon.csv
+/figures/
+*.regions
+*.log

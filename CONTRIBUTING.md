@@ -1,15 +1,8 @@
 # Contributing
 
-Contributions that improve correctness, documentation, tests, or the core
-DPDC-SW implementation are welcome.
+1. Keep each change focused and explain any effect on the privacy model, adjacency relation, or public output.
+2. Add a test for behavior changes. For connectivity updates, check that the partition matches full recomputation.
+3. Install the test dependencies with `python -m pip install -e ".[experiments]"` and run `python -m pytest -q tests` from the repository root.
+4. For changes to a benchmark, describe the parameters and evaluation range and explain any changes to the saved aggregate results.
 
-1. Create a focused branch.
-2. Keep real datasets, generated results, and paper artifacts outside this repository.
-   Small synthetic examples and data preparation instructions belong in dataset/.
-3. Add or update a test for every behavioral change.
-4. Run `python -m unittest discover -s tests -v` before opening a pull request.
-5. Describe any change to the privacy model, adjacency relation, or released
-   output explicitly in the pull request.
-
-Please do not commit private trajectory data, credentials, local absolute
-paths, generated experiment results, or environment directories.
+Keep personal records, raw check-ins, local paths, caches, environments, and generated figures out of commits. Store local reruns in a separate directory under `results/`.

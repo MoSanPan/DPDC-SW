@@ -1,12 +1,9 @@
-"""DPDC-SW continual-release core algorithm.
+"""DPDC-SW continual clustering over sliding windows.
 
-Each raw arrival batch is accessed exactly once by the standard Laplace
-mechanism in :meth:`DPDCSW.step`.  The clustering contribution begins after
-this privacy primitive: reusable-window aggregation is converted into lower
-and upper core graphs that enclose the unknown non-private topology with a
-public confidence level.  Cluster extraction, topology certification, border
-assignment, and event generation use only private batch synopses and public
-geometry, so they are differential-privacy post-processing.
+DPDCSW.step privatizes the incoming batch histogram once. The rolling
+densities, hysteresis rule, dynamic forest, border assignment, and event
+extraction use these noisy histograms and public geometry. Optional
+topology certificates use the same private state.
 """
 
 from __future__ import annotations
@@ -28,7 +25,7 @@ Cell = int
 
 
 class PublicGrid:
-    """A public fixed grid with data-independent radius neighborhoods."""
+    """Store public grid geometry and fixed radius neighborhoods."""
 
     def __init__(self, cfg: DPDCConfig):
         self.cfg = cfg
@@ -60,7 +57,7 @@ class PublicGrid:
                     if float(delta @ delta) <= radius2:
                         local.append(other)
             self.density_neighbors.append(np.asarray(local, dtype=int))
-            self.graph_neighbors.append([other for other in local if other != cell])
+            self.graph_neighbors.append(tuple(other for other in local if other != cell))
         self.graph_sources = np.fromiter(
             (
                 cell
@@ -159,8 +156,7 @@ class RollingPrivacyAccountant:
         sequence_bound = max(value for _, value in self.history)
         if sequence_bound > self.epsilon + 1e-10:
             raise RuntimeError(
-                f"event-level privacy budget exceeded: "
-                f"{sequence_bound:.6g} > {self.epsilon:.6g}"
+                f"Event-level privacy budget exceeded: {sequence_bound:.6g} > {self.epsilon:.6g}"
             )
         self.records.append(
             {
@@ -210,7 +206,7 @@ def private_components(active: Set[Cell], grid: PublicGrid) -> List[Set[Cell]]:
 def evolution_events(
     previous: Sequence[Set[Cell]], current: Sequence[Set[Cell]], timestamp: int
 ) -> List[dict]:
-    """Return the complete overlap-graph event record used as ground truth."""
+    """Return unfiltered overlap events for a pair of partitions."""
 
     old = list(previous)
     new = list(current)
@@ -238,30 +234,38 @@ def release_evolution_events(
     timestamp: int,
     min_component_cells: int = 16,
     min_change_ratio: float = 0.05,
-) -> List[dict]:
-    """Suppress unsupported overlap-graph events in a released partition.
+    previous_ids: Sequence[int] | None = None,
+    return_id_mapping: bool = False,
+) -> List[dict] | Tuple[List[dict], Dict[int, int]]:
+    """Extract events from significant overlaps between successive partitions.
 
-    A single boundary cell can otherwise create a split or merge whenever DP
-    noise changes connectivity.  The public support and overlap thresholds are
-    applied uniformly to every evaluated method and are pure post-processing.
-    ``evolution_events`` remains the unfiltered reference definition.
+    A cell index identifies candidate overlaps. Filtering weak links prevents
+    a stray fragment from masking a one-to-one shrink or identifier transfer.
+    Set return_id_mapping to request the surviving identifiers by new index.
     """
 
     old = [set(part) for part in previous]
     new = [set(part) for part in current]
     events: List[dict] = []
-    # Compute each intersection only once. This also handles overlapping
-    # region families produced by the shared point-label evaluation adapter.
+
+    # Index cells before accumulating overlaps between old and new components.
+    cell_to_old: Dict[int, List[int]] = {}
+    for i, before in enumerate(old):
+        for cell in before:
+            cell_to_old.setdefault(cell, []).append(i)
+
     overlaps: Dict[Tuple[int, int], int] = {}
     old_to_new: List[List[int]] = [[] for _ in old]
     new_to_old: List[List[int]] = [[] for _ in new]
-    for i, before in enumerate(old):
-        for j, after in enumerate(new):
-            count = len(before & after)
-            if count:
-                overlaps[i, j] = count
-                old_to_new[i].append(j)
-                new_to_old[j].append(i)
+    for j, after in enumerate(new):
+        counts: Dict[int, int] = {}
+        for cell in after:
+            for i in cell_to_old.get(cell, ()):
+                counts[i] = counts.get(i, 0) + 1
+        for i, count in sorted(counts.items()):
+            overlaps[i, j] = count
+            old_to_new[i].append(j)
+            new_to_old[j].append(i)
 
     sorted_old: Dict[int, List[int]] = {}
     sorted_new: Dict[int, List[int]] = {}
@@ -276,22 +280,30 @@ def release_evolution_events(
             sorted_new[j] = sorted(new[j])
         return sorted_new[j].copy()
 
+    # Unmatched components -> death / birth
     for i, matches in enumerate(old_to_new):
-        before = old[i]
-        if not matches:
-            if len(before) >= min_component_cells:
-                events.append(
-                    {"time": timestamp, "type": "death", "before": [old_cells(i)], "after": []}
-                )
-            continue
+        if not matches and len(old[i]) >= min_component_cells:
+            events.append(
+                {"time": timestamp, "type": "death", "before": [old_cells(i)], "after": []}
+            )
+    for j, matches in enumerate(new_to_old):
+        if not matches and len(new[j]) >= min_component_cells:
+            events.append(
+                {"time": timestamp, "type": "birth", "before": [], "after": [new_cells(j)]}
+            )
 
+    # Significant successors (splits) and predecessors (merges)
+    succ: List[List[int]] = [[] for _ in old]
+    for i, matches in enumerate(old_to_new):
+        before_len = max(len(old[i]), 1)
         significant = [
             j
             for j in matches
             if len(new[j]) >= min_component_cells
-            and overlaps[i, j] / max(len(before), 1) >= min_change_ratio
+            and overlaps[i, j] / before_len >= min_change_ratio
         ]
-        if len(significant) > 1:
+        succ[i] = significant
+        if len(significant) >= 2:
             events.append(
                 {
                     "time": timestamp,
@@ -300,39 +312,20 @@ def release_evolution_events(
                     "after": [new_cells(j) for j in significant],
                 }
             )
-        elif len(matches) == 1:
-            after = new[matches[0]]
-            intersection = overlaps[i, matches[0]]
-            lost = len(before) - intersection
-            if (
-                len(before) + len(after) - intersection >= min_component_cells
-                and lost / max(len(before), 1) >= min_change_ratio
-            ):
-                events.append(
-                    {
-                        "time": timestamp,
-                        "type": "shrink",
-                        "before": [old_cells(i)],
-                        "after": [new_cells(matches[0])],
-                    }
-                )
 
+    pred: List[List[int]] = [[] for _ in new]
     for j, matches in enumerate(new_to_old):
-        after = new[j]
-        if not matches:
-            if len(after) >= min_component_cells:
-                events.append(
-                    {"time": timestamp, "type": "birth", "before": [], "after": [new_cells(j)]}
-                )
+        if len(new[j]) < min_component_cells:
             continue
-
+        after_len = max(len(new[j]), 1)
         significant = [
             i
             for i in matches
             if len(old[i]) >= min_component_cells
-            and overlaps[i, j] / max(len(after), 1) >= min_change_ratio
+            and overlaps[i, j] / after_len >= min_change_ratio
         ]
-        if len(significant) > 1:
+        pred[j] = significant
+        if len(significant) >= 2:
             events.append(
                 {
                     "time": timestamp,
@@ -341,6 +334,52 @@ def release_evolution_events(
                     "after": [new_cells(j)],
                 }
             )
+
+    # Build filtered significant overlap graph B_t^{sig} so weak overlaps or
+    # tiny stray fragments do not suppress genuine 1-to-1 shrinks or ID transfer.
+    sig_edges: Set[Tuple[int, int]] = set()
+    for i, js in enumerate(succ):
+        for j in js:
+            sig_edges.add((i, j))
+    for j, is_ in enumerate(pred):
+        for i in is_:
+            sig_edges.add((i, j))
+    for (i, j), intersection in overlaps.items():
+        if (i, j) in sig_edges:
+            continue
+        union_size = len(old[i]) + len(new[j]) - intersection
+        denom = max(len(old[i]), len(new[j]), 1)
+        if union_size >= min_component_cells and intersection / denom >= min_change_ratio:
+            sig_edges.add((i, j))
+
+    sig_out: List[List[int]] = [[] for _ in old]
+    sig_in: List[List[int]] = [[] for _ in new]
+    for i, j in sorted(sig_edges):
+        sig_out[i].append(j)
+        sig_in[j].append(i)
+
+    id_mapping: Dict[int, int] = {}
+    for i, j in sorted(sig_edges):
+        if len(sig_out[i]) == 1 and len(sig_in[j]) == 1:
+            intersection = overlaps[i, j]
+            union_size = len(old[i]) + len(new[j]) - intersection
+            lost = len(old[i]) - intersection
+            if (
+                union_size >= min_component_cells
+                and lost / max(len(old[i]), 1) >= min_change_ratio
+            ):
+                events.append(
+                    {
+                        "time": timestamp,
+                        "type": "shrink",
+                        "before": [old_cells(i)],
+                        "after": [new_cells(j)],
+                    }
+                )
+            id_mapping[j] = previous_ids[i] if previous_ids is not None else i
+
+    if return_id_mapping:
+        return events, id_mapping
     return events
 
 
@@ -391,10 +430,10 @@ class StepResult:
 class DPDCSW:
     """One-time private synopses with continual cluster/event release."""
 
-    def __init__(self, cfg: DPDCConfig):
+    def __init__(self, cfg: DPDCConfig, grid: PublicGrid | None = None):
         cfg.validate()
         self.cfg = cfg
-        self.grid = PublicGrid(cfg)
+        self.grid = grid if grid is not None else PublicGrid(cfg)
         rows: List[int] = []
         columns: List[int] = []
         for cell, neighbors in enumerate(self.grid.density_neighbors):
@@ -415,7 +454,9 @@ class DPDCSW:
         self.active: Set[Cell] = set()
         self.active_mask = np.zeros(self.grid.size, dtype=bool)
         self.components: List[Set[Cell]] = []
-        self.dynamic_forest = ExpirationAwareDynamicForest(self.grid.graph_neighbors)
+        self.dynamic_forest = ExpirationAwareDynamicForest(
+            self.grid.graph_neighbors, trusted_neighbors=True
+        )
         self.topology: TopologyCertificate | None = None
         self.release_index = 0
 
@@ -432,7 +473,7 @@ class DPDCSW:
         return density, density - margin, density + margin, margin
 
     def _certified_cores(self, lower: np.ndarray, upper: np.ndarray) -> Set[Cell]:
-        """Use separate entry and retention conditions to reduce noisy flips."""
+        """Use the lower bound for entry and the upper bound for retention."""
 
         entry = lower >= self.cfg.min_pts
         threshold = self.cfg.min_pts - self.cfg.hysteresis_ratio * (
@@ -568,9 +609,8 @@ class DPDCSW:
             labels[cells] = cluster_id
             core_mask[cells] = True
 
-        # Only a core cell may claim a border cell.  Building candidates from
-        # core edges avoids a full-grid scan and prevents the old accidental
-        # transitive expansion through previously assigned border cells.
+        # Only core cells can claim borders. This prevents labels propagating
+        # through chains of border cells.
         sources = self.grid.graph_sources
         targets = self.grid.graph_targets
         eligible = core_mask[sources] & ~core_mask[targets]
@@ -607,10 +647,12 @@ class DPDCSW:
         epsilon_spent: float,
         score_cells: Set[Cell] | None = None,
     ) -> Dict[Cell, int]:
-        """Predict certified no-arrival core expiration from retained synopses.
+        """Predict no-arrival core expiration via the hysteresis exit condition.
 
-        The score is used only to choose among graph-valid forest edges.  It
-        therefore cannot change the maintained component partition.
+        Matches Eqs. (projected-density)-(cell-horizon): simulates FIFO
+        expiration of retained synopses and records the earliest step ``s`` at
+        which ``d_{t+s}^{(0)}(g) + m_{t+s}^{(0)}(g) < tau``.  Because the score
+        only ranks valid edges in ``G_t^c``, it never alters connectivity.
         """
 
         selected = active if score_cells is None else active & score_cells
@@ -618,7 +660,7 @@ class DPDCSW:
             return {}
         if not self.cfg.expiration_aware or not self.batches:
             return {cell: timestamp + 1 for cell in selected}
-        cells = np.asarray(sorted(selected), dtype=int)
+        cells = np.fromiter(selected, dtype=int, count=len(selected))
         contributions = np.vstack(
             [batch.density_contribution[cells] for batch in self.batches]
         )
@@ -626,21 +668,20 @@ class DPDCSW:
         scores = np.full(cells.size, timestamp + len(self.batches) + 1, dtype=int)
         unresolved = np.ones(cells.size, dtype=bool)
         scale = 0.0 if math.isinf(epsilon_spent) else self.cfg.sensitivity / epsilon_spent
-        log_term = math.log(2.0 * self.grid.size / self.cfg.certificate_beta)
+        cap = self.cfg.margin_cap_ratio * self.cfg.min_pts
         neighbor_counts = self.density_neighbor_counts[cells]
         for removed_batches in range(1, len(self.batches) + 1):
-            suffix = suffix - contributions[removed_batches - 1]
+            suffix -= contributions[removed_batches - 1]
             retained = len(self.batches) - removed_batches
-            term_counts = retained * neighbor_counts
-            gaussian = scale * np.sqrt(8.0 * term_counts * log_term)
-            exponential = 2.0 * math.sqrt(2.0) * scale * log_term
-            margin = np.maximum(gaussian, exponential) if retained else np.zeros_like(suffix)
-            expires = unresolved & ((suffix - margin) < self.cfg.min_pts)
+            sigma = scale * np.sqrt(2.0 * retained * neighbor_counts) if retained else np.zeros_like(suffix)
+            margin = np.minimum(cap, self.cfg.confidence_z * sigma)
+            exit_threshold = self.cfg.min_pts - self.cfg.hysteresis_ratio * margin
+            expires = unresolved & ((suffix + margin) < exit_threshold)
             scores[expires] = timestamp + removed_batches
             unresolved[expires] = False
             if not unresolved.any():
                 break
-        return {int(cell): int(score) for cell, score in zip(cells, scores)}
+        return dict(zip(cells.tolist(), scores.tolist()))
 
     def _dynamic_components(
         self,
@@ -648,57 +689,60 @@ class DPDCSW:
         timestamp: int,
         epsilon_spent: float,
     ) -> Tuple[List[Set[Cell]], ForestUpdate, float, float]:
-        """Maintain connectivity incrementally, with an exact rebuild fallback."""
+        """Maintain connectivity with interleaved searches and lazy horizon scores."""
 
         started = time.perf_counter()
+        backend = self.cfg.connectivity_backend
+        if backend == "rebuild":
+            union_size = len(target | self.active)
+            changed = len(target ^ self.active)
+            change_ratio = changed / union_size if union_size else 0.0
+            components = private_components(target, self.grid)
+            elapsed = time.perf_counter() - started
+            tree_edges = max(0, len(target) - len(components))
+            update = ForestUpdate(
+                added_vertices=len(target),
+                removed_vertices=0,
+                tree_links=tree_edges,
+                tree_cuts=0,
+                replacement_links=0,
+                replacement_probes=0,
+                forest_churn=0,
+                active_vertices=len(target),
+                tree_edges=tree_edges,
+                non_tree_edges=0,
+                mode="rebuild",
+            )
+            return components, update, change_ratio, elapsed
+
         union_size = len(target | self.dynamic_forest.active)
         changed = len(target ^ self.dynamic_forest.active)
         change_ratio = changed / union_size if union_size else 0.0
-        backend = self.cfg.connectivity_backend
         should_rebuild = (
-            backend == "rebuild"
-            or not self.dynamic_forest.active
+            not self.dynamic_forest.active
             or (backend == "hybrid" and change_ratio >= self.cfg.dynamic_rebuild_ratio)
         )
-        # Horizons only rank edges touched by this update.  A deletion can
-        # repair only its previous component; an insertion can link only to
-        # its active public neighbors.  Restricting the score calculation to
-        # those cells preserves every edge comparison made by EADF while
-        # avoiding a full active-graph score pass on localized changes.
-        expiration: Dict[Cell, int] = {}
-        if changed or should_rebuild:
-            if should_rebuild:
-                score_cells = set(target)
-            else:
-                added = target - self.dynamic_forest.active
-                removed = self.dynamic_forest.active - target
-                score_cells = set(added)
-                affected_ids = {
-                    self.dynamic_forest.component_of[cell]
-                    for cell in removed
-                    if cell in self.dynamic_forest.component_of
-                }
-                for component_id in affected_ids:
-                    score_cells.update(
-                        self.dynamic_forest.component_members[component_id] & target
-                    )
-                for cell in added:
-                    score_cells.update(
-                        other
-                        for other in self.grid.graph_neighbors[cell]
-                        if other in target
-                    )
-            expiration = self._expiration_scores(
-                target, timestamp, epsilon_spent, score_cells
-            )
         if should_rebuild:
+            expiration = (
+                self._expiration_scores(target, timestamp, epsilon_spent, target)
+                if self.cfg.expiration_aware
+                else {}
+            )
             update = self.dynamic_forest.rebuild(target, expiration)
         else:
-            update = self.dynamic_forest.update(target, expiration)
+            provider = (
+                (lambda cells: self._expiration_scores(target, timestamp, epsilon_spent, cells))
+                if self.cfg.expiration_aware
+                else None
+            )
+            update = self.dynamic_forest.update(
+                target, expiration_provider=provider
+            )
         if self.cfg.verify_dynamic_forest:
             self.dynamic_forest.assert_matches_rebuild()
+        components = self.dynamic_forest.components()
         elapsed = time.perf_counter() - started
-        return self.dynamic_forest.components(), update, change_ratio, elapsed
+        return components, update, change_ratio, elapsed
 
     def _release_from_histogram(
         self,
@@ -873,5 +917,39 @@ class DPDCSW:
             epsilon_spent=epsilon_t,
             privacy_bound=rolling,
             retained_batches=len(self.batches),
+            started=started,
+        )
+
+
+class IndependentWindowDPDC(DPDCSW):
+    """Same clustering backend, with independent full-window privatization.
+
+    Under event-level adjacency and unit stride, one point can affect at
+    most ``w`` static window invocations, so each invocation uses
+    ``epsilon / w``. This class exists only as the controlled reuse ablation.
+    """
+
+    @property
+    def epsilon_per_window(self) -> float:
+        return self.cfg.epsilon / self.cfg.window_size
+
+    def step(self, timestamp: int, points: Sequence[Point]) -> StepResult:
+        started = time.perf_counter()
+        epsilon_t = self.epsilon_per_window
+        raw = self.grid.histogram(points)
+        estimate, variance = private_histogram(
+            raw,
+            epsilon_t,
+            self.cfg.sensitivity,
+            self.rng,
+            self.cfg.nonnegative_histogram,
+        )
+        return self._release_from_histogram(
+            timestamp=timestamp,
+            histogram=estimate,
+            cell_variance=variance,
+            epsilon_spent=epsilon_t,
+            privacy_bound=self.cfg.window_size * epsilon_t,
+            retained_batches=self.cfg.window_size,
             started=started,
         )

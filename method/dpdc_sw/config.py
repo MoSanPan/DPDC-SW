@@ -42,9 +42,7 @@ class DPDCConfig:
     dynamic_rebuild_ratio: float = 0.50
     expiration_aware: bool = True
     verify_dynamic_forest: bool = False
-    # The earlier lower/upper topology envelope performs two additional full
-    # graph traversals.  It is retained as an optional analysis, but disabled
-    # on the real-time dynamic path.
+    # Optional topology certificates require two additional graph traversals.
     enable_topology_certificates: bool = False
     seed: int = 7
 

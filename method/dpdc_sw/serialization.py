@@ -6,6 +6,12 @@ from .model import DPDCSW, StepResult
 
 
 def result_to_dict(model: DPDCSW, result: StepResult) -> dict:
+    """Serialize core components, events, and optional certificates.
+
+    The clusters field contains core cells as grid coordinates. Event
+    supports contain the corresponding integer cell indices.
+    """
+
     def cells(values):
         return [list(model.grid.to_xy(cell)) for cell in sorted(values)]
 

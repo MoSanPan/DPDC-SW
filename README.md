@@ -65,12 +65,16 @@ python -m experiments.run_experiments --seeds 10 --workers 4 --out-dir results/r
 python -m experiments.plot_figures --res-dir results/rerun --fig-dir figures/rerun
 ```
 
+Both runners use the same ten fixed seeds by default for every randomized configuration, including every grid resolution and batch duration. Use `--seeds N` to select the first N seeds (1 to 10). The `--smoke` option overrides this with one seed and shorter streams. Each runner checks for missing or duplicate runs before aggregating results.
+
 To repeat just the five-resolution connectivity sweep with numerical libraries limited to one thread, run the following commands.
 
 ```bash
 python -m experiments.run_grid5
 python -m experiments.plot_figures --grid-dir results/rerun-grid5 --fig-dir figures/grid-rerun
 ```
+
+The full grid sweep produces 300 runs (two cities, five resolutions, three backends, ten seeds) and 30 summary rows. The [measurement notes](results/README.md) explain the peak-memory replays and the noiseless reference.
 
 The full benchmark includes point-level DBSCAN and may require substantial memory. Use fewer workers on memory-constrained machines. Runtime and memory depend on the machine and software environment.
 

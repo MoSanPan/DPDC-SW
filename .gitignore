@@ -21,6 +21,7 @@ dist/
 !/results/README.md
 !/results/exp*_summary.csv
 !/results/exp*_wilcoxon.csv
+!/results/repetition_audit.csv
 /figures/
 *.regions
 *.log

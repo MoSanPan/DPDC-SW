@@ -12,8 +12,15 @@ The CSV files summarize runs on Synthetic, NYC, and TKY. Use `python -m experime
 | [exp5a_eadf_grid_summary.csv](exp5a_eadf_grid_summary.csv) | Connectivity time, replacement links, and probes at five grid resolutions |
 | [exp5b_batch_scaling_summary.csv](exp5b_batch_scaling_summary.csv) | Release cost for 12-, 24-, and 48-hour batches |
 | [exp6_event_thresholds_summary.csv](exp6_event_thresholds_summary.csv) | Event extraction over 16 support and overlap threshold pairs |
+| [repetition_audit.csv](repetition_audit.csv) | Distinct seeds, reference repetitions, peak measurements and summary counts by experiment |
 
-The three `*_wilcoxon.csv` files contain paired, two-sided signed-rank comparisons. Columns ending in `_mean`, `_std` and `_count` give the mean, sample standard deviation, and number of available observations. Deterministic references may have a single observation. The runner uses ten seeds by default, five for the batch-duration experiment and five for the grid sweep except for three at grid side 160.
+The repetition audit checks the underlying measurements for each group. The event breakdown groups the same releases by event type, so its rows share trials with the privacy sweep. The grid and batch sweeps each contain 30 groups with ten seeds per group.
+
+We retained existing trials and ran the missing seeds. For the 24-hour batches, we reused 50 trials from the privacy and ablation sweeps after checking that the settings and quality metrics matched on the 50 overlapping trials. Timings include observations from different runs and can vary with system load.
+
+The three `*_wilcoxon.csv` files contain paired, two-sided signed-rank comparisons. Columns ending in `_mean`, `_std` and `_count` give the mean, sample standard deviation, and number of available observations. The full benchmark uses the same ten fixed seeds for each randomized configuration, including all five grid resolutions and all three batch durations. A conditional metric such as delay can have fewer valid observations when no events match.
+
+`NP-DPDC` has one deterministic quality observation per configuration. The privacy and window sweeps repeat its runtime measurements ten times. The privacy sweep also measures peak memory on each run. Reruns write the individual measurements to `exp1_nonprivate_timing_raw.csv` and `exp2_nonprivate_timing_raw.csv`. The first observation also appears in the respective main raw file and is counted only once in the summary.
 
 ## Interpreting the measurements
 
@@ -22,6 +29,6 @@ The three `*_wilcoxon.csv` files contain paired, two-sided signed-rank compariso
 - ARI and AMI with the suffix `db` refer to non-private point-level DBSCAN. Event scores use the noiseless grid. For comparison methods that return point labels, the evaluation maps each non-noise cluster onto occupied grid cells.
 - Candidate events must have the same type, differ by at most two release steps, and have a similarity of at least 0.30. Births use Jaccard similarity on successor regions. Deaths use predecessor regions. Other event types average the two similarities. The matcher selects pairs greedily in descending similarity order and prefers smaller time differences on ties. Each event can match once.
 - Delay columns measure absolute timing error in steps among matched events. Runs with no matches have missing timing errors. Overall event scores include false positives for types without reference events.
-- Runtime is in milliseconds. Memory columns with `mb` in their names use MiB. The main peak covers model construction through the first 12 full windows of the first seed. The separate connectivity replay excludes the public grid and expiration scoring.
+- Runtime is in milliseconds. Memory columns with `mb` in their names use MiB. For every seed, the main memory replay covers model construction through the first 12 full windows. The privacy and ablation sweeps measure this peak at budget 1, and the batch sweep measures it at every duration. The separate connectivity replay uses each seed's active cores and excludes the public grid and expiration scoring. Reported memory means average the individual peaks.
 
 The overall event F1 scores for TKY at budget 1 are 0.660 for DPDC-SW and 0.230 for DP-DBSCAN-Reuse. Neither method matched the single reference death. The single observation limits conclusions about that event type.

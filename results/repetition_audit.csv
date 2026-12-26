@@ -1,0 +1,9 @@
+experiment,randomized_groups,min_distinct_seeds,max_distinct_seeds,randomized_rows,deterministic_score_rows,nonprivate_timing_rows,peak_measurements,summary_groups_checked
+exp1_privacy,105,10,10,1050,3,30,180,108
+exp2_window,75,10,10,750,15,150,0,90
+exp3a_ablation,54,10,10,540,0,0,180,54
+exp3b_hysteresis,36,10,10,360,0,0,0,36
+exp4_event_breakdown,270,10,10,2700,18,0,0,288
+exp5a_eadf_grid,30,10,10,300,0,0,300,30
+exp5b_batch_scaling,30,10,10,300,0,0,300,30
+exp6_event_thresholds,96,10,10,960,0,0,0,96

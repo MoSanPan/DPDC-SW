@@ -179,6 +179,18 @@ EPSILONS = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0]
 WINDOW_SIZES = [4, 8, 12, 16, 20]
 Z_VALUES = [0.0, 0.15, 0.35, 0.50, 0.75, 1.0]
 EVENT_TYPES = ("birth", "death", "split", "merge", "shrink")
+PRIVACY_METHODS = ("DPDC-SW", "DP-DBSCAN-Reuse", "w/o Reuse", "DP-DBSCAN", "MOSAIC")
+DETAIL_EPSILONS = (0.5, 1.0, 2.0)
+ABLATION_METHODS = (
+    "DPDC-SW", "w/o Reuse", "w/o Hysteresis", "w/o EADF", "w/o Expiration", "DP-DBSCAN-Reuse",
+)
+ABLATION_EPSILONS = (0.25, 1.0, 2.0)
+HYSTERESIS_EPSILONS = (0.25, 1.0)
+GRID_BACKENDS = ("DPDC-SW (EADF)", "w/o Expiration", "w/o EADF (FullRebuild)")
+BATCH_METHODS = ("DPDC-SW", "w/o EADF", "DP-DBSCAN-Reuse", "DP-DBSCAN", "MOSAIC")
+SLOT_HOURS = (12, 24, 48)
+TIME_METRICS = ("runtime_ms", "runtime_p95_ms", "conn_ms")
+NP_TIMING_METRICS = (*TIME_METRICS, "peak_mem_mb")
 
 NYC_BOUNDS = (40.49, 40.92, -74.27, -73.68)
 TKY_BOUNDS = (35.50, 35.86, 139.47, 139.92)
@@ -649,8 +661,11 @@ def run_method_stream(
     return_regions: bool = False,
     shared_grid: PublicGrid | None = None,
     regions_only: bool = False,
+    timing_only: bool = False,
 ) -> Tuple[dict, Dict[str, Any], List[Tuple[int, List[Set[int]]]] | None]:
-    """Run one method, optionally replaying only its event input regions."""
+    """Run one method, optionally collecting just regions or noiseless timing repeats."""
+    if timing_only and (method != "NP-DPDC" or regions_only or return_regions):
+        raise ValueError("timing_only requires NP-DPDC and no region outputs")
 
     ref_by_index = {r["index"]: r for r in refs}
     eval_indices = set(ref_by_index)
@@ -868,6 +883,15 @@ def run_method_stream(
             prev_regions = regions
             continue
 
+        runtimes_ms.append(total_ms)
+        if not math.isnan(conn_ms):
+            conn_ms_list.append(conn_ms)
+
+        if timing_only:
+            # Region transitions still belong to the timed work. Skip only external scoring.
+            prev_regions = regions
+            continue
+
         if len(ref["points"]) > 0:
             ari_db.append(float(adjusted_rand_score(ref["dbscan_labels"], labels)))
             ami_db.append(float(adjusted_mutual_info_score(ref["dbscan_labels"], labels)))
@@ -881,10 +905,6 @@ def run_method_stream(
             core_f1_list.append(2.0 * inter / (len(active_now) + len(gt_act)))
         else:
             core_f1_list.append(1.0)
-
-        runtimes_ms.append(total_ms)
-        if not math.isnan(conn_ms):
-            conn_ms_list.append(conn_ms)
 
         if idx > first_eval_idx:
             # Adjacent-release partition variation (1 - ARI between consecutive cell labelings)
@@ -905,23 +925,31 @@ def run_method_stream(
     if regions_only:
         return {}, {}, collected_regions
 
-    ev_grid = score_events_detailed(pred_events, gt_grid_events, delay_tolerance=2)
-
-    row = {
+    config = {
         "dataset": spec.name,
         "window_size": spec.window_size,
         "epsilon": epsilon,
         "confidence_z": confidence_z if method not in {"NP-DPDC", "w/o Hysteresis"} else 0.0,
         "method": method,
         "seed": seed,
+    }
+    timing = {
+        "runtime_ms": float(np.mean(runtimes_ms)),
+        "runtime_p95_ms": float(np.quantile(runtimes_ms, 0.95)),
+        "conn_ms": float(np.mean(conn_ms_list)) if conn_ms_list else math.nan,
+    }
+    if timing_only:
+        return {**config, **timing, "peak_mem_mb": peak_mem_mb}, {}, None
+
+    ev_grid = score_events_detailed(pred_events, gt_grid_events, delay_tolerance=2)
+    row = {
+        **config,
         "ARI_db": float(np.mean(ari_db)),
         "AMI_db": float(np.mean(ami_db)),
         "ARI_grid": float(np.mean(ari_grid)),
         "AMI_grid": float(np.mean(ami_grid)),
         "core_F1": float(np.mean(core_f1_list)),
-        "runtime_ms": float(np.mean(runtimes_ms)),
-        "runtime_p95_ms": float(np.quantile(runtimes_ms, 0.95)),
-        "conn_ms": float(np.mean(conn_ms_list)) if conn_ms_list else math.nan,
+        **timing,
         "adj_var": float(np.mean(adj_vars)) if adj_vars else math.nan,
         "flip_rate": float(np.mean(flip_rates)) if flip_rates else math.nan,
         "rep_links": float(np.mean(rep_links_list)) if rep_links_list else math.nan,
@@ -933,6 +961,29 @@ def run_method_stream(
         "event_delay_grid": ev_grid["mean_delay"],
     }
     return row, {"grid": ev_grid}, (collected_regions if return_regions else None)
+
+
+def check_repetitions(
+    df: pd.DataFrame, seeds: Sequence[int], *, required: Sequence[str] = (), **axes: Sequence[Any]
+) -> None:
+    """Require exactly one observation per planned configuration and seed."""
+    columns = [*axes, "seed"]
+    expected = pd.MultiIndex.from_product([*axes.values(), seeds], names=columns)
+    actual = pd.MultiIndex.from_frame(df[columns])
+    if expected.empty or not expected.is_unique:
+        raise ValueError("Experiment settings and seeds must be nonempty and distinct")
+    missing = expected.difference(actual)
+    extra = actual.difference(expected)
+    duplicates = actual[actual.duplicated()]
+    if len(missing) or len(extra) or len(duplicates):
+        raise RuntimeError(
+            f"Incomplete sweep for {columns}: missing={missing[:3].tolist()}, "
+            f"unexpected={extra[:3].tolist()}, duplicate={duplicates[:3].tolist()}"
+        )
+    for metric in required:
+        bad = ~np.isfinite(df[metric].to_numpy(dtype=float))
+        if bad.any():
+            raise RuntimeError(f"Missing {metric} for {columns}: {actual[bad][:3].tolist()}")
 
 
 def summarize_mean_std(df: pd.DataFrame, group_cols: List[str]) -> pd.DataFrame:
@@ -1018,27 +1069,25 @@ def event_rows(dataset: str, epsilon: float, method: str, seed: int, scores: dic
     return rows
 
 
-def _worker_exp1_seed(args: Tuple[DatasetSpec, List[dict], int, bool]) -> Tuple[List[dict], List[dict]]:
+def _worker_exp1_seed(args: Tuple[DatasetSpec, List[dict], int]) -> Tuple[List[dict], List[dict]]:
     """Run the budget sweep for one stream and one seed."""
-    spec, refs, seed, is_seed0 = args
+    spec, refs, seed = args
     sgrid = PublicGrid(make_cfg(spec, 1.0, 0))
-    methods = ["DPDC-SW", "DP-DBSCAN-Reuse", "w/o Reuse", "DP-DBSCAN", "MOSAIC"]
-    detail_eps = {0.5, 1.0, 2.0}
     raw_rows: List[dict] = []
     ev_type_rows: List[dict] = []
     for eps in EPSILONS:
-        for method in methods:
+        for method in PRIVACY_METHODS:
             row, det, _ = run_method_stream(
                 spec,
                 refs,
                 method,
                 eps,
                 seed,
-                measure_memory=(is_seed0 and eps == 1.0),
+                measure_memory=(eps == 1.0),
                 shared_grid=sgrid,
             )
             raw_rows.append(row)
-            if eps in detail_eps:
+            if eps in DETAIL_EPSILONS:
                 ev_type_rows.extend(event_rows(spec.name, eps, method, seed, det))
     return raw_rows, ev_type_rows
 
@@ -1048,44 +1097,55 @@ def _worker_exp2_seed(args: Tuple[DatasetSpec, List[dict], int]) -> List[dict]:
     spec_w, refs_w, seed = args
     sgrid = PublicGrid(make_cfg(spec_w, 1.0, 0))
     rows: List[dict] = []
-    for method in ("DPDC-SW", "DP-DBSCAN-Reuse", "w/o Reuse", "DP-DBSCAN", "MOSAIC"):
+    for method in PRIVACY_METHODS:
         row, _, _ = run_method_stream(spec_w, refs_w, method, 1.0, seed, shared_grid=sgrid)
         rows.append(row)
     return rows
 
 
-def _worker_exp3_seed(args: Tuple[DatasetSpec, List[dict], int, bool]) -> Tuple[List[dict], List[dict]]:
+def _worker_exp3_seed(args: Tuple[DatasetSpec, List[dict], int]) -> Tuple[List[dict], List[dict]]:
     """Run Exp 3A (w/o ablations) and Exp 3B (hysteresis z-sweep) for one seed."""
-    spec, refs, seed, is_seed0 = args
+    spec, refs, seed = args
     sgrid = PublicGrid(make_cfg(spec, 1.0, 0))
-    ablation_methods = [
-        "DPDC-SW",
-        "w/o Reuse",
-        "w/o Hysteresis",
-        "w/o EADF",
-        "w/o Expiration",
-        "DP-DBSCAN-Reuse",
-    ]
     abl_rows: List[dict] = []
     hyst_rows: List[dict] = []
-    for eps in (0.25, 1.0, 2.0):
-        for method in ablation_methods:
+    for eps in ABLATION_EPSILONS:
+        for method in ABLATION_METHODS:
             row, _, _ = run_method_stream(
                 spec,
                 refs,
                 method,
                 eps,
                 seed,
-                measure_memory=(is_seed0 and eps == 1.0),
+                measure_memory=(eps == 1.0),
                 shared_grid=sgrid,
             )
             abl_rows.append(row)
-    for eps in (0.25, 1.0):
+    for eps in HYSTERESIS_EPSILONS:
         for z in Z_VALUES:
             row, _, _ = run_method_stream(spec, refs, "DPDC-SW", eps, seed, confidence_z=z, shared_grid=sgrid)
             row["confidence_z"] = z
             hyst_rows.append(row)
     return abl_rows, hyst_rows
+
+
+def _benchmark_reference(
+    spec: DatasetSpec, refs: List[dict], grid: PublicGrid, seeds: List[int], *, measure_memory: bool
+) -> Tuple[dict, dict, List[dict]]:
+    """Score the deterministic reference once and time every independent replay."""
+    axis = "epsilon" if measure_memory else "window_size"
+    metrics = NP_TIMING_METRICS if measure_memory else TIME_METRICS
+    keys = ("dataset", axis, "method", "seed", *metrics)
+    timing_rows = []
+    for i, seed in enumerate(seeds):
+        row, details, _ = run_method_stream(
+            spec, refs, "NP-DPDC", float("inf"), seed, measure_memory=measure_memory,
+            shared_grid=grid, timing_only=(i > 0),
+        )
+        timing_rows.append({k: row[k] for k in keys})
+        if i == 0:
+            quality, events = row, details
+    return quality, events, timing_rows
 
 
 def run_exp1_and_exp4(
@@ -1101,19 +1161,18 @@ def run_exp1_and_exp4(
     print("\n=== EXP 1 & EXP 4: PRIVACY SWEEP + PER-EVENT BREAKDOWN ===", flush=True)
     raw_rows: List[dict] = []
     ev_type_rows: List[dict] = []
+    np_timing_rows: List[dict] = []
 
     for spec in specs:
         t_ds = time.perf_counter()
         refs = refs_map[spec.name]
         sgrid = grids_map[spec.name]
-        # Evaluate the noiseless grid once per stream.
-        row_np, det_np, _ = run_method_stream(
-            spec, refs, "NP-DPDC", float("inf"), seeds[0], measure_memory=True, shared_grid=sgrid
-        )
+        row_np, det_np, timings = _benchmark_reference(spec, refs, sgrid, seeds, measure_memory=True)
         raw_rows.append(row_np)
+        np_timing_rows.extend(timings)
         ev_type_rows.extend(event_rows(spec.name, float("inf"), "NP-DPDC", seeds[0], det_np))
 
-        tasks = [(spec, refs, seed, s_idx == 0) for s_idx, seed in enumerate(seeds)]
+        tasks = [(spec, refs, seed) for seed in seeds]
         if workers > 1 and len(tasks) > 1:
             with ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
                 for r_chunk, e_chunk in pool.map(_worker_exp1_seed, tasks):
@@ -1129,9 +1188,22 @@ def run_exp1_and_exp4(
             flush=True,
         )
 
+    datasets = [s.name for s in specs]
     df1 = pd.DataFrame(raw_rows)
+    np_times = pd.DataFrame(np_timing_rows)
+    private = df1["method"] != "NP-DPDC"
+    check_repetitions(df1[private], seeds, dataset=datasets, epsilon=EPSILONS, method=PRIVACY_METHODS)
+    np_axes = dict(dataset=datasets, epsilon=[float("inf")], method=["NP-DPDC"])
+    check_repetitions(df1[~private], seeds[:1], **np_axes)
+    check_repetitions(np_times, seeds, required=NP_TIMING_METRICS, **np_axes)
+    check_repetitions(
+        df1[df1["epsilon"] == 1.0], seeds, required=["peak_mem_mb"], dataset=datasets, method=PRIVACY_METHODS
+    )
     df1.to_csv(out_dir / "exp1_privacy_raw.csv", index=False)
-    sum1 = summarize_mean_std(df1, ["dataset", "epsilon", "method"])
+    np_times.to_csv(out_dir / "exp1_nonprivate_timing_raw.csv", index=False)
+    # The first measurement is already in df1. Further rows contain no quality scores.
+    observations = pd.concat([df1, np_times[np_times["seed"] != seeds[0]]], ignore_index=True)
+    sum1 = summarize_mean_std(observations, ["dataset", "epsilon", "method"])
     sum1.to_csv(out_dir / "exp1_privacy_summary.csv", index=False)
     wil1 = compute_wilcoxon_table(
         df1[df1["method"] != "NP-DPDC"],
@@ -1142,6 +1214,12 @@ def run_exp1_and_exp4(
     wil1.to_csv(out_dir / "exp1_wilcoxon.csv", index=False)
 
     df4 = pd.DataFrame(ev_type_rows)
+    private = df4["method"] != "NP-DPDC"
+    events = dict(ref_kind=["grid"], event_type=[*EVENT_TYPES, "overall"])
+    check_repetitions(
+        df4[private], seeds, dataset=datasets, epsilon=DETAIL_EPSILONS, method=PRIVACY_METHODS, **events
+    )
+    check_repetitions(df4[~private], seeds[:1], **np_axes, **events)
     df4.to_csv(out_dir / "exp4_event_breakdown_raw.csv", index=False)
     sum4 = summarize_mean_std(df4, ["dataset", "epsilon", "ref_kind", "method", "event_type"])
     sum4.to_csv(out_dir / "exp4_event_breakdown_summary.csv", index=False)
@@ -1159,6 +1237,7 @@ def run_exp2_window_sweep(
     print("\n=== EXP 2: WINDOW SENSITIVITY (COMMON TIME RANGE t >= 19) ===", flush=True)
     common_start = max(WINDOW_SIZES) - 1  # 19
     rows: List[dict] = []
+    np_timing_rows: List[dict] = []
 
     for base_spec in specs:
         base_grid = PublicGrid(make_cfg(base_spec, 1.0, 0))
@@ -1168,10 +1247,9 @@ def run_exp2_window_sweep(
             refs_w, _ = prepare_dual_references(
                 spec_w, min_eval_index=common_start, grid=base_grid, workers=workers
             )
-            row_np, _, _ = run_method_stream(
-                spec_w, refs_w, "NP-DPDC", float("inf"), seeds[0], shared_grid=base_grid
-            )
+            row_np, _, timings = _benchmark_reference(spec_w, refs_w, base_grid, seeds, measure_memory=False)
             rows.append(row_np)
+            np_timing_rows.extend(timings)
             tasks = [(spec_w, refs_w, seed) for seed in seeds]
             if workers > 1 and len(tasks) > 1:
                 with ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
@@ -1186,8 +1264,16 @@ def run_exp2_window_sweep(
             )
 
     df2 = pd.DataFrame(rows)
+    windows = dict(dataset=[s.name for s in specs], window_size=WINDOW_SIZES)
+    private = df2["method"] != "NP-DPDC"
+    check_repetitions(df2[private], seeds, method=PRIVACY_METHODS, **windows)
+    check_repetitions(df2[~private], seeds[:1], method=["NP-DPDC"], **windows)
+    np_times = pd.DataFrame(np_timing_rows)
+    check_repetitions(np_times, seeds, required=TIME_METRICS, method=["NP-DPDC"], **windows)
     df2.to_csv(out_dir / "exp2_window_raw.csv", index=False)
-    sum2 = summarize_mean_std(df2, ["dataset", "window_size", "method"])
+    np_times.to_csv(out_dir / "exp2_nonprivate_timing_raw.csv", index=False)
+    observations = pd.concat([df2, np_times[np_times["seed"] != seeds[0]]], ignore_index=True)
+    sum2 = summarize_mean_std(observations, ["dataset", "window_size", "method"])
     sum2.to_csv(out_dir / "exp2_window_summary.csv", index=False)
     wil2 = compute_wilcoxon_table(
         df2[df2["method"] != "NP-DPDC"],
@@ -1216,7 +1302,7 @@ def run_exp3_ablation_and_hysteresis(
     for spec in specs:
         t_ds = time.perf_counter()
         refs = refs_map[spec.name]
-        tasks = [(spec, refs, seed, s_idx == 0) for s_idx, seed in enumerate(seeds)]
+        tasks = [(spec, refs, seed) for seed in seeds]
         if workers > 1 and len(tasks) > 1:
             with ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
                 for a_chunk, h_chunk in pool.map(_worker_exp3_seed, tasks):
@@ -1232,7 +1318,12 @@ def run_exp3_ablation_and_hysteresis(
             flush=True,
         )
 
+    datasets = [s.name for s in specs]
     df3a = pd.DataFrame(abl_rows)
+    check_repetitions(df3a, seeds, dataset=datasets, epsilon=ABLATION_EPSILONS, method=ABLATION_METHODS)
+    check_repetitions(
+        df3a[df3a["epsilon"] == 1.0], seeds, required=["peak_mem_mb"], dataset=datasets, method=ABLATION_METHODS
+    )
     df3a.to_csv(out_dir / "exp3a_ablation_raw.csv", index=False)
     sum3a = summarize_mean_std(df3a, ["dataset", "epsilon", "method"])
     sum3a.to_csv(out_dir / "exp3a_ablation_summary.csv", index=False)
@@ -1254,6 +1345,7 @@ def run_exp3_ablation_and_hysteresis(
     wil3a.to_csv(out_dir / "exp3a_wilcoxon.csv", index=False)
 
     df3b = pd.DataFrame(hyst_rows)
+    check_repetitions(df3b, seeds, dataset=datasets, epsilon=HYSTERESIS_EPSILONS, confidence_z=Z_VALUES)
     df3b.to_csv(out_dir / "exp3b_hysteresis_raw.csv", index=False)
     sum3b = summarize_mean_std(df3b, ["dataset", "epsilon", "confidence_z"])
     sum3b.to_csv(out_dir / "exp3b_hysteresis_summary.csv", index=False)
@@ -1265,7 +1357,6 @@ def grid_sweep(
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Measure connectivity work on the same stream across all three backends."""
     real_specs = [s for s in specs if s.name in {"NYC", "TKY"}]
-    grid_seeds = seeds[:5] if len(seeds) >= 5 else seeds
 
     # Share grid geometry across the three backends and all seeds at each resolution.
     grid_rows: List[dict] = []
@@ -1274,10 +1365,9 @@ def grid_sweep(
             t_g = time.perf_counter()
             spec_g = replace(base_spec, grid_size=gsize)
             # Build PublicGrid ONCE and share its geometry across seeds/backends
-            shared_grid = PublicGrid(make_cfg(spec_g, 2.0, grid_seeds[0]))
-            use_seeds = grid_seeds[:3] if gsize >= 160 else grid_seeds
+            shared_grid = PublicGrid(make_cfg(spec_g, 2.0, seeds[0]))
 
-            for s_idx, seed in enumerate(use_seeds):
+            for seed in seeds:
                 cfg_base = make_cfg(spec_g, epsilon=2.0, seed=seed, confidence_z=0.35)
                 m_eadf = DPDCSW(cfg_base, grid=shared_grid)
                 m_noexp = DPDCSW(replace(cfg_base, expiration_aware=False), grid=shared_grid)
@@ -1300,7 +1390,7 @@ def grid_sweep(
 
                 stats: Dict[str, Dict[str, List[float]]] = {
                     b: defaultdict(list)
-                    for b in ("DPDC-SW (EADF)", "w/o Expiration", "w/o EADF (FullRebuild)")
+                    for b in GRID_BACKENDS
                 }
                 exact_match = True
                 active_trace: List[Set[int]] = []
@@ -1342,26 +1432,25 @@ def grid_sweep(
                                     1.0 if res.diagnostics["forest_replacement_probes"] == 0 else 0.0
                                 )
 
-                # Peak memory of connectivity data structure on seed 0
+                # Replay each seed outside the timed loop for the connectivity memory peak.
                 mem_by_backend: Dict[str, float] = {}
-                if s_idx == 0:
-                    for bname in ("DPDC-SW (EADF)", "w/o Expiration", "w/o EADF (FullRebuild)"):
-                        tracemalloc.start()
-                        if bname == "w/o EADF (FullRebuild)":
-                            for act in active_trace:
-                                _ = private_components(act, shared_grid)
-                        else:
-                            f_mem = ExpirationAwareDynamicForest(
-                                shared_grid.graph_neighbors, trusted_neighbors=True
-                            )
-                            for act in active_trace:
-                                f_mem.update(act)
-                                _ = f_mem.components()
-                        _, pk = tracemalloc.get_traced_memory()
-                        tracemalloc.stop()
-                        mem_by_backend[bname] = pk / (1024 * 1024)
+                for bname in GRID_BACKENDS:
+                    tracemalloc.start()
+                    if bname == "w/o EADF (FullRebuild)":
+                        for act in active_trace:
+                            _ = private_components(act, shared_grid)
+                    else:
+                        f_mem = ExpirationAwareDynamicForest(
+                            shared_grid.graph_neighbors, trusted_neighbors=True
+                        )
+                        for act in active_trace:
+                            f_mem.update(act)
+                            _ = f_mem.components()
+                    _, pk = tracemalloc.get_traced_memory()
+                    tracemalloc.stop()
+                    mem_by_backend[bname] = pk / (1024 * 1024)
 
-                for bname in ("DPDC-SW (EADF)", "w/o Expiration", "w/o EADF (FullRebuild)"):
+                for bname in GRID_BACKENDS:
                     st = stats[bname]
                     grid_rows.append(
                         {
@@ -1381,16 +1470,22 @@ def grid_sweep(
                             "leaf_peel_only_rate": (
                                 float(np.mean(st["leaf_peel_only"])) if st["leaf_peel_only"] else math.nan
                             ),
-                            "peak_conn_mem_mb": mem_by_backend.get(bname, math.nan),
+                            "peak_conn_mem_mb": mem_by_backend[bname],
                             "exact_match": float(exact_match),
                         }
                     )
             print(
-                f"  [Exp5A] {base_spec.name:4s} grid={gsize:3d}x{gsize:3d} ({len(use_seeds)} seeds) done in {time.perf_counter()-t_g:.1f}s",
+                f"  [Exp5A] {base_spec.name:4s} grid={gsize:3d}x{gsize:3d} ({len(seeds)} seeds) done in {time.perf_counter()-t_g:.1f}s",
                 flush=True,
             )
 
     df5a = pd.DataFrame(grid_rows)
+    check_repetitions(
+        df5a, seeds, required=["peak_conn_mem_mb", "conn_ms_mean", "total_ms_mean"],
+        dataset=[s.name for s in real_specs], grid_size=grid_sizes, backend=GRID_BACKENDS,
+    )
+    if not df5a["exact_match"].eq(1).all():
+        raise RuntimeError("Connectivity backends produced different core partitions")
     df5a.to_csv(out_dir / "exp5a_eadf_grid_raw.csv", index=False)
     sum5a = summarize_mean_std(df5a, ["dataset", "grid_size", "backend"])
     sum5a.to_csv(out_dir / "exp5a_eadf_grid_summary.csv", index=False)
@@ -1411,12 +1506,11 @@ def run_exp5_eadf_and_batch_scalability(
 
     # Part 5B: Batch-size / slot-duration scaling (12h, 24h, 48h over the same 120-day span)
     batch_rows: List[dict] = []
-    batch_seeds = seeds[:5] if len(seeds) >= 5 else seeds
     for name, fname, bounds, base_min_pts in (
         ("NYC", DATA_DIR / "dataset_tsmc2014" / "dataset_TSMC2014_NYC.txt", NYC_BOUNDS, 100),
         ("TKY", DATA_DIR / "dataset_tsmc2014" / "dataset_TSMC2014_TKY.txt", TKY_BOUNDS, 120),
     ):
-        for slot_hours in (12, 24, 48):
+        for slot_hours in SLOT_HOURS:
             t_b = time.perf_counter()
             n_slots = int(num_days * 24 // slot_hours)
             # Both the threshold and the duration of a window change with the time slot.
@@ -1439,15 +1533,15 @@ def run_exp5_eadf_and_batch_scalability(
                 window_size=8,
             )
             refs_b, grid_b = prepare_dual_references(spec_b, workers=workers)
-            for method in ("DPDC-SW", "w/o EADF", "DP-DBSCAN-Reuse", "DP-DBSCAN", "MOSAIC"):
-                for s_idx, seed in enumerate(batch_seeds):
+            for method in BATCH_METHODS:
+                for seed in seeds:
                     row, _, _ = run_method_stream(
                         spec_b,
                         refs_b,
                         method,
                         epsilon=1.0,
                         seed=seed,
-                        measure_memory=(s_idx == 0),
+                        measure_memory=True,
                         shared_grid=grid_b,
                     )
                     row["slot_hours"] = slot_hours
@@ -1455,11 +1549,15 @@ def run_exp5_eadf_and_batch_scalability(
                     row["num_batches"] = n_slots
                     batch_rows.append(row)
             print(
-                f"  [Exp5B] {name:4s} slot={slot_hours:2d}h (B~{mean_batch_size:6.0f}, {len(batch_seeds)} seeds) done in {time.perf_counter()-t_b:.1f}s",
+                f"  [Exp5B] {name:4s} slot={slot_hours:2d}h (B~{mean_batch_size:6.0f}, {len(seeds)} seeds) done in {time.perf_counter()-t_b:.1f}s",
                 flush=True,
             )
 
     df5b = pd.DataFrame(batch_rows)
+    check_repetitions(
+        df5b, seeds, required=["peak_mem_mb", "runtime_ms"],
+        dataset=["NYC", "TKY"], slot_hours=SLOT_HOURS, method=BATCH_METHODS,
+    )
     df5b.to_csv(out_dir / "exp5b_batch_scaling_raw.csv", index=False)
     sum5b = summarize_mean_std(df5b, ["dataset", "slot_hours", "method"])
     sum5b.to_csv(out_dir / "exp5b_batch_scaling_summary.csv", index=False)
@@ -1543,6 +1641,10 @@ def run_exp6_event_thresholds(
         )
 
     df6 = pd.DataFrame(rows)
+    check_repetitions(
+        df6, seeds, dataset=[s.name for s in specs], method=["DPDC-SW", "DP-DBSCAN-Reuse"],
+        s_min=s_mins, rho=rhos,
+    )
     df6.to_csv(out_dir / "exp6_event_thresholds_raw.csv", index=False)
     sum6 = summarize_mean_std(df6, ["dataset", "method", "s_min", "rho"])
     sum6.to_csv(out_dir / "exp6_event_thresholds_summary.csv", index=False)
@@ -1551,7 +1653,10 @@ def run_exp6_event_thresholds(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the DPDC-SW experiments.")
-    parser.add_argument("--seeds", type=int, choices=range(1, 11), default=10, help="Number of fixed seeds.")
+    parser.add_argument(
+        "--seeds", type=int, choices=range(1, len(TEN_SEEDS) + 1), default=len(TEN_SEEDS),
+        help="Number of fixed seeds.",
+    )
     parser.add_argument(
         "--workers", type=int, default=6, help="Maximum processes for reference preparation and seed sweeps."
     )

@@ -9,7 +9,7 @@ import math
 from itertools import groupby
 from pathlib import Path
 
-from dpdc_sw import DPDCConfig, DPDCSW, result_to_dict
+from dpdc_sw import DPDCConfig, DPDCSW, release_to_dict
 
 
 def read_batches(path: Path):
@@ -38,10 +38,11 @@ def main():
     model = DPDCSW(DPDCConfig(
         x_min=0.0, x_max=10.0, y_min=0.0, y_max=10.0,
         grid_size=16, radius=1.0, min_pts=20.0, window_size=4, epsilon=2.0,
+        confidence_z=0.35,
     ))
     for timestamp, points in read_batches(args.input):
         result = model.step(timestamp, points)
-        print(json.dumps(result_to_dict(model, result), separators=(",", ":")))
+        print(json.dumps(release_to_dict(model, result), separators=(",", ":")))
 
 
 if __name__ == "__main__":

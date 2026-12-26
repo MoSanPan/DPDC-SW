@@ -1,15 +1,44 @@
-"""Serialize a private release without raw coordinates or point IDs."""
+"""Serialize released cluster regions and, separately, optional diagnostics."""
 
 from __future__ import annotations
 
 from .model import DPDCSW, StepResult
 
 
+def release_to_dict(model: DPDCSW, result: StepResult) -> dict:
+    """Return the published snapshot using zero-based grid coordinates.
+
+    Each region contains its core and assigned border cells. Events use
+    core components from consecutive releases and retain their original
+    grouping. Cluster positions are local to the current snapshot.
+    """
+    snapshot = result.clusters
+    regions = [[] for _ in snapshot.components]
+    for cell, label in enumerate(snapshot.cell_labels):
+        if label >= 0:
+            regions[label].append(list(model.grid.to_xy(cell)))
+
+    def supports(parts):
+        return [[list(model.grid.to_xy(int(cell))) for cell in part] for part in parts]
+
+    events = [
+        {
+            "time": int(event["time"]),
+            "type": event["type"],
+            "before": supports(event["before"]),
+            "after": supports(event["after"]),
+        }
+        for event in snapshot.events
+    ]
+    return {"time": int(result.timestamp), "clusters": regions, "events": events}
+
+
 def result_to_dict(model: DPDCSW, result: StepResult) -> dict:
-    """Serialize core components, events, and optional certificates.
+    """Return the legacy diagnostic schema for local inspection.
 
     The clusters field contains core cells as grid coordinates. Event
-    supports contain the corresponding integer cell indices.
+    supports contain integer cell indices. Use release_to_dict for the
+    border-expanded regions and events in the paper.
     """
 
     def cells(values):

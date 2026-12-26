@@ -6,7 +6,7 @@ import json
 
 import numpy as np
 
-from dpdc_sw import DPDCConfig, DPDCSW, result_to_dict
+from dpdc_sw import DPDCConfig, DPDCSW, release_to_dict
 
 
 def generated_stream(seed: int = 7, batches: int = 8, batch_size: int = 80):
@@ -30,13 +30,14 @@ def main() -> None:
         min_pts=20.0,
         window_size=4,
         epsilon=2.0,
+        confidence_z=0.35,
         seed=42,
     )
     model = DPDCSW(config)
 
     for timestamp, points in generated_stream():
         result = model.step(timestamp, points)
-        release = result_to_dict(model, result)
+        release = release_to_dict(model, result)
         print(json.dumps(release, separators=(",", ":")))
 
 

@@ -45,6 +45,9 @@ class DPDCConfig:
     # Optional topology certificates require two additional graph traversals.
     enable_topology_certificates: bool = False
     seed: int = 7
+    # Thresholds for events on the core partitions of adjacent releases.
+    min_component_cells: int = 16
+    min_change_ratio: float = 0.05
 
     @property
     def sensitivity(self) -> float:
@@ -65,6 +68,10 @@ class DPDCConfig:
             raise ValueError("radius and min_pts must be positive")
         if self.window_size <= 0:
             raise ValueError("window_size must be positive")
+        if self.min_component_cells < 1:
+            raise ValueError("min_component_cells must be positive")
+        if not 0 <= self.min_change_ratio <= 1:
+            raise ValueError("min_change_ratio must be in [0, 1]")
         if self.epsilon <= 0:
             raise ValueError("epsilon must be positive")
         if self.adjacency not in {"add_remove", "replace"}:

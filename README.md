@@ -19,7 +19,7 @@ The core package uses NumPy and SciPy. Install the additional dependencies for t
 ## Process a stream
 
 ```python
-from dpdc_sw import DPDCConfig, DPDCSW, result_to_dict
+from dpdc_sw import DPDCConfig, DPDCSW, release_to_dict
 from examples.minimal_stream import generated_stream
 
 config = DPDCConfig(
@@ -30,12 +30,14 @@ config = DPDCConfig(
 model = DPDCSW(config)
 for timestamp, points in generated_stream():
     result = model.step(timestamp, points)
-    print(result_to_dict(model, result))
+    print(release_to_dict(model, result))
 ```
 
 Call `step` once per public interval, including empty intervals. Each point is an `(x, y)` pair. The example uses small demonstration parameters. See [input preparation](dataset/README.md) for the benchmark data.
 
-- `result_to_dict` returns the timestamp, core components, events, and certificate fields. The `clusters` field represents the core components as grid coordinates. Border assignments are available in `result.clusters.cell_labels`.
+- `release_to_dict` returns exactly `time`, `clusters`, and `events`. Each cluster includes its core cells and assigned border cells. Positions in the cluster list are local to each snapshot.
+- Event records contain `time`, `type`, `before`, and `after`. The two support lists contain core components from the preceding and current snapshots. Regions and event supports both use zero-based `[x, y]` grid indices. The serializer reads events already computed by `step`.
+- For local diagnostics, `result_to_dict` retains the legacy core-only schema, integer event cell indices, and topology certificates. The stream examples use `release_to_dict`.
 - `connectivity_backend="dynamic"` selects EADF. `"rebuild"` recomputes components, and `"hybrid"` can switch to a rebuild on large changes. Set `verify_dynamic_forest=True` for a comparison against a full traversal after each update.
 - EADF peels deleted leaves, interleaves searches from cut endpoints, and probes public neighbors for replacement edges. It evaluates projected exit times on demand. Expiration scores choose among valid edges, so they can change the forest while preserving its connected components.
 - Event extraction filters weak overlap edges before deciding one-to-one shrinkage. Event evaluation is separate. For births it compares successor regions, and for deaths it compares predecessor regions. See [evaluation details](results/README.md).

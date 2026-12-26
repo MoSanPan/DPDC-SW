@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 from experiments import run_experiments as runner
+from dpdc_sw import model as core
 
 
 def tiny_spec(name="Synthetic"):
@@ -100,14 +101,19 @@ def test_replays_time_region_transitions_but_score_once(measure_memory, monkeypa
     spec = tiny_spec()
     refs, grid = runner.prepare_dual_references(spec)
     score = Mock(wraps=runner.score_events_detailed)
-    extract = Mock(wraps=runner.release_evolution_events)
+    extract = Mock(wraps=core.release_evolution_events)
+    duplicate = Mock(wraps=runner.release_evolution_events)
     monkeypatch.setattr(runner, "score_events_detailed", score)
-    monkeypatch.setattr(runner, "release_evolution_events", extract)
+    monkeypatch.setattr(core, "release_evolution_events", extract)
+    monkeypatch.setattr(runner, "release_evolution_events", duplicate)
     _, _, measurements = runner._benchmark_reference(
         spec, refs, grid, runner.TEN_SEEDS, measure_memory=measure_memory
     )
     assert score.call_count == 1
-    assert extract.call_count == 10 * (len(refs) - 1)
+    # This tiny stream fits entirely in the separate 12-window memory replay.
+    passes = len(runner.TEN_SEEDS) * (2 if measure_memory else 1)
+    assert extract.call_count == passes * len(spec.stream)
+    duplicate.assert_not_called()
     assert len(measurements) == 10
     for row in measurements:
         assert ("peak_mem_mb" in row) == measure_memory
@@ -123,6 +129,27 @@ def test_batch_duration_uses_all_requested_seeds(tmp_path, monkeypatch):
     assert len(raw) == 300
     assert raw.peak_mem_mb.notna().all()
     assert raw.groupby(["dataset", "slot_hours", "method"]).seed.nunique().eq(10).all()
+
+
+@pytest.mark.parametrize("method", ["DPDC-SW", "w/o Reuse", "w/o Hysteresis", "w/o EADF", "w/o Expiration"])
+def test_one_extraction_per_model_step_with_custom_thresholds(method, monkeypatch):
+    spec = tiny_spec()
+    duplicate = Mock(wraps=runner.release_evolution_events)
+    monkeypatch.setattr(runner, "release_evolution_events", duplicate)
+    refs, grid = runner.prepare_dual_references(spec, s_min=1, rho=0.2)
+    assert refs[0]["grid_events"] == []
+    extract = Mock(wraps=core.release_evolution_events)
+    score = Mock(wraps=runner.score_events_detailed)
+    monkeypatch.setattr(core, "release_evolution_events", extract)
+    monkeypatch.setattr(runner, "score_events_detailed", score)
+    runner.run_method_stream(spec, refs, method, 1.0, 10007, s_min=1, rho=0.2, shared_grid=grid)
+    assert extract.call_count == (len(refs) if method == "w/o Reuse" else len(spec.stream))
+    for call in extract.call_args_list:
+        assert call.kwargs["min_component_cells"] == 1
+        assert call.kwargs["min_change_ratio"] == 0.2
+    duplicate.assert_not_called()
+    score.assert_called_once()
+    assert all(event["time"] > refs[0]["time"] for event in score.call_args.args[0])
 
 
 @pytest.mark.parametrize("flags,n,grids", [([], 10, 5), (["--seeds", "7"], 7, 5), (["--smoke"], 1, 2)])

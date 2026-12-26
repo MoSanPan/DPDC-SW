@@ -16,7 +16,11 @@ The CSV files summarize runs on Synthetic, NYC, and TKY. Use `python -m experime
 
 The repetition audit checks the underlying measurements for each group. The event breakdown groups the same releases by event type, so its rows share trials with the privacy sweep. The grid and batch sweeps each contain 30 groups with ten seeds per group.
 
-We retained existing trials and ran the missing seeds. For the 24-hour batches, we reused 50 trials from the privacy and ablation sweeps after checking that the settings and quality metrics matched on the 50 overlapping trials. Timings include observations from different runs and can vary with system load.
+Each DPDC model update now extracts events once. The benchmark uses these events directly and scores only transitions within the evaluation interval. It includes clustering, label and region conversion, and event extraction in the release time. Input preparation, I/O, serialization and scoring are outside the timer. Mosaic includes the point-level DBSCAN cost measured once for each window and shared across seeds.
+
+We reran the affected timing measurements for ten trials per setting across the privacy (45 settings), window (45), ablation (45), hysteresis (36) and batch-duration (12) sweeps. These 1,830 full-stream replays used four workers with one numerical thread each. Each run contributes its mean and 95th percentile across evaluated windows, plus the mean connectivity time. We aggregate the run-level measurements across seeds. The three paired test files use the updated timings.
+
+The original quality scores, separate peak-memory measurements, external method timings and dedicated grid sweep are retained. For 24-hour batches, 50 records originally came from matching privacy or ablation runs. We timed each affected batch setting separately, including the 24-hour setting. Timings from different sessions can vary with system load.
 
 The three `*_wilcoxon.csv` files contain paired, two-sided signed-rank comparisons. Columns ending in `_mean`, `_std` and `_count` give the mean, sample standard deviation, and number of available observations. The full benchmark uses the same ten fixed seeds for each randomized configuration, including all five grid resolutions and all three batch durations. A conditional metric such as delay can have fewer valid observations when no events match.
 

@@ -584,6 +584,8 @@ class DPDCSW:
                     previous=self.topology.lower_components,
                     current=lower_components,
                     timestamp=timestamp,
+                    min_component_cells=self.cfg.min_component_cells,
+                    min_change_ratio=self.cfg.min_change_ratio,
                 )
 
         return TopologyCertificate(
@@ -786,7 +788,11 @@ class DPDCSW:
             self._dynamic_components(target, timestamp, epsilon_spent)
         )
         labels = self._labels(density, components)
-        events = release_evolution_events(previous_components, components, timestamp)
+        events = release_evolution_events(
+            previous_components, components, timestamp,
+            min_component_cells=self.cfg.min_component_cells,
+            min_change_ratio=self.cfg.min_change_ratio,
+        )
         snapshot = ClusterSnapshot(
             active_cores=set(target),
             components=[set(part) for part in components],

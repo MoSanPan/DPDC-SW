@@ -223,7 +223,7 @@ def build_specs(
         "batches": len(syn_stream),
         "total_records": int(sum(syn_lens)),
         "batch_min": int(min(syn_lens)),
-        "batch_median": int(np.median(syn_lens)),
+        "batch_median": float(np.median(syn_lens)),
         "batch_max": int(max(syn_lens)),
         "adjacency": "add_remove",
         "sensitivity": 1.0,
@@ -265,7 +265,7 @@ def build_specs(
             "batches": len(nyc_stream),
             "total_records": int(sum(nyc_lens)),
             "batch_min": int(min(nyc_lens)),
-            "batch_median": int(np.median(nyc_lens)),
+            "batch_median": float(np.median(nyc_lens)),
             "batch_max": int(max(nyc_lens)),
             "users_w8_min_med_max": [int(min(w8_u)), int(np.median(w8_u)), int(max(w8_u))],
             "users_w20_min_med_max": [int(min(w20_u)), int(np.median(w20_u)), int(max(w20_u))],
@@ -310,7 +310,7 @@ def build_specs(
             "batches": len(tky_stream),
             "total_records": int(sum(tky_lens)),
             "batch_min": int(min(tky_lens)),
-            "batch_median": int(np.median(tky_lens)),
+            "batch_median": float(np.median(tky_lens)),
             "batch_max": int(max(tky_lens)),
             "users_w8_min_med_max": [int(min(w8_ut)), int(np.median(w8_ut)), int(max(w8_ut))],
             "users_w20_min_med_max": [int(min(w20_ut)), int(np.median(w20_ut)), int(max(w20_ut))],
@@ -393,13 +393,13 @@ def prepare_dual_references(
     """Precompute BOTH point-level DBSCAN and non-private grid (NP-DPDC) references."""
 
     cfg_np = make_cfg(spec, epsilon=float("inf"), seed=0, confidence_z=0.0, connectivity_backend="rebuild")
-    np_model = DPDCSW(cfg_np, grid=grid)
+    np_model = DPDCSW(replace(cfg_np, min_component_cells=s_min, min_change_ratio=rho), grid=grid)
     if grid is None:
         grid = np_model.grid
     eval_start = (spec.window_size - 1) if min_eval_index is None else min_eval_index
 
     queue: deque[np.ndarray] = deque()
-    raw_windows: List[Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, List[Set[int]], Set[int]]] = []
+    raw_windows: List[Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, List[Set[int]], Set[int], List[dict]]] = []
 
     for index, (ts, batch) in enumerate(spec.stream):
         arr = np.asarray(batch, dtype=float).reshape(-1, 2) if len(batch) else np.empty((0, 2), dtype=float)
@@ -414,7 +414,8 @@ def prepare_dual_references(
         cells = grid.cells_for_points(points)
         grid_lab = np_model.labels_for_cells(cells, np_res.clusters)
         grid_regs = [set(p) for p in np_res.clusters.components]
-        raw_windows.append((index, ts, points, cells, grid_lab, grid_regs, set(np_res.clusters.active_cores)))
+        grid_events = np_res.clusters.events if raw_windows else []
+        raw_windows.append((index, ts, points, cells, grid_lab, grid_regs, set(np_res.clusters.active_cores), grid_events))
 
     db_tasks = [(w[2], spec.radius, spec.min_pts) for w in raw_windows]
     if workers > 1 and len(db_tasks) > 4:
@@ -423,18 +424,10 @@ def prepare_dual_references(
     else:
         db_results = [_dbscan_one_window(t) for t in db_tasks]
 
-    prev_grid_regions: List[Set[int]] = []
     refs: List[dict] = []
-    for (index, ts, points, cells, grid_lab, grid_regs, grid_active), (db_lab, db_sec) in zip(
+    for (index, ts, points, cells, grid_lab, grid_regs, grid_active, grid_ev), (db_lab, db_sec) in zip(
         raw_windows, db_results
     ):
-        if refs:
-            grid_ev = release_evolution_events(
-                prev_grid_regions, grid_regs, ts, min_component_cells=s_min, min_change_ratio=rho
-            )
-        else:
-            grid_ev = []
-
         refs.append(
             {
                 "index": index,
@@ -449,7 +442,6 @@ def prepare_dual_references(
                 "grid_events": grid_ev,
             }
         )
-        prev_grid_regions = grid_regs
     return refs, grid
 
 
@@ -663,9 +655,14 @@ def run_method_stream(
     regions_only: bool = False,
     timing_only: bool = False,
 ) -> Tuple[dict, Dict[str, Any], List[Tuple[int, List[Set[int]]]] | None]:
-    """Run one method, optionally collecting just regions or noiseless timing repeats."""
-    if timing_only and (method != "NP-DPDC" or regions_only or return_regions):
-        raise ValueError("timing_only requires NP-DPDC and no region outputs")
+    """Run a stream, optionally keeping only timing or only region outputs.
+
+    Timing includes the method and its point/region projections. DPDC-SW
+    extracts events inside step(). Point-based baselines extract them here.
+    Input preparation, serialization and accuracy scoring are outside the timer.
+    """
+    if timing_only and (regions_only or return_regions):
+        raise ValueError("timing_only and region outputs are mutually exclusive")
 
     ref_by_index = {r["index"]: r for r in refs}
     eval_indices = set(ref_by_index)
@@ -678,54 +675,19 @@ def run_method_stream(
     )
     grid_arg = shared_grid
 
-    if method == "NP-DPDC":
-        cfg = make_cfg(spec, float("inf"), seed, confidence_z=0.0, connectivity_backend="rebuild")
-        model: Any = DPDCSW(cfg, grid=grid_arg)
-    elif method == "DPDC-SW":
+    dpdc_methods = {"NP-DPDC", "DPDC-SW", "w/o Reuse", "w/o Hysteresis", "w/o EADF", "w/o Expiration"}
+    if method in dpdc_methods:
         cfg = make_cfg(
             spec,
-            epsilon,
+            float("inf") if method == "NP-DPDC" else epsilon,
             seed,
-            confidence_z=confidence_z,
-            connectivity_backend="dynamic",
-            expiration_aware=True,
+            confidence_z=0.0 if method in {"NP-DPDC", "w/o Hysteresis"} else confidence_z,
+            connectivity_backend="rebuild" if method in {"NP-DPDC", "w/o EADF"} else "dynamic",
+            expiration_aware=method not in {"w/o EADF", "w/o Expiration"},
         )
-        model = DPDCSW(cfg, grid=grid_arg)
-    elif method == "w/o Reuse":
-        cfg = make_cfg(
-            spec,
-            epsilon,
-            seed,
-            confidence_z=confidence_z,
-            connectivity_backend="dynamic",
-            expiration_aware=True,
-        )
-        model = IndependentWindowDPDC(cfg, grid=grid_arg)
-    elif method == "w/o Hysteresis":
-        cfg = make_cfg(
-            spec, epsilon, seed, confidence_z=0.0, connectivity_backend="dynamic", expiration_aware=True
-        )
-        model = DPDCSW(cfg, grid=grid_arg)
-    elif method == "w/o EADF":
-        cfg = make_cfg(
-            spec,
-            epsilon,
-            seed,
-            confidence_z=confidence_z,
-            connectivity_backend="rebuild",
-            expiration_aware=False,
-        )
-        model = DPDCSW(cfg, grid=grid_arg)
-    elif method == "w/o Expiration":
-        cfg = make_cfg(
-            spec,
-            epsilon,
-            seed,
-            confidence_z=confidence_z,
-            connectivity_backend="dynamic",
-            expiration_aware=False,
-        )
-        model = DPDCSW(cfg, grid=grid_arg)
+        cfg = replace(cfg, min_component_cells=s_min, min_change_ratio=rho)
+        cls = IndependentWindowDPDC if method == "w/o Reuse" else DPDCSW
+        model: Any = cls(cfg, grid=grid_arg)
     elif method == "DP-DBSCAN-Reuse":
         model = ReusedSynopsisDPDBSCAN(
             DPDBSCANConfig(
@@ -781,31 +743,25 @@ def run_method_stream(
     prev_active: Set[int] = set()
     prev_pred_cell_labels: np.ndarray | None = None
 
-    is_streaming_dpdc = method in {
-        "NP-DPDC",
-        "DPDC-SW",
-        "w/o Hysteresis",
-        "w/o EADF",
-        "w/o Expiration",
-    }
-
     for idx, (ts, batch) in enumerate(spec.stream):
-        if is_streaming_dpdc:
-            res = model.step(ts, batch)
-            if idx not in eval_indices:
-                continue
+        if method in dpdc_methods:
+            if method == "w/o Reuse":
+                if idx not in eval_indices:
+                    continue
+                res = model.step(ts, ref_by_index[idx]["points"])
+            else:
+                res = model.step(ts, batch)
+                if idx not in eval_indices:
+                    continue
             ref = ref_by_index[idx]
             t_post = time.perf_counter()
             labels = model.labels_for_cells(ref["cells"], res.clusters)
             regions = [set(p) for p in res.clusters.components]
             active_now = set(res.clusters.active_cores)
             cell_lab = res.clusters.cell_labels
-            if idx > first_eval_idx:
-                ev = release_evolution_events(
-                    prev_regions, regions, ts, min_component_cells=s_min, min_change_ratio=rho
-                )
-            else:
-                ev = []
+            # step() already times event extraction. Ignore the transition
+            # into the first evaluated window when scoring the common range.
+            ev = res.clusters.events if idx > first_eval_idx else []
             post_sec = time.perf_counter() - t_post
             total_ms = (res.runtime_seconds + post_sec) * 1e3
             conn_ms = res.diagnostics["connectivity_runtime_seconds"] * 1e3
@@ -832,26 +788,6 @@ def run_method_stream(
                 ev = []
             total_ms = (time.perf_counter() - t0) * 1e3
             conn_ms = math.nan
-        elif method == "w/o Reuse":
-            if idx not in eval_indices:
-                continue
-            ref = ref_by_index[idx]
-            res = model.step(ts, ref["points"])
-            t_post = time.perf_counter()
-            labels = model.labels_for_cells(ref["cells"], res.clusters)
-            regions = [set(p) for p in res.clusters.components]
-            active_now = set(res.clusters.active_cores)
-            cell_lab = res.clusters.cell_labels
-            if idx > first_eval_idx:
-                ev = release_evolution_events(
-                    prev_regions, regions, ts, min_component_cells=s_min, min_change_ratio=rho
-                )
-            else:
-                ev = []
-            total_ms = (res.runtime_seconds + (time.perf_counter() - t_post)) * 1e3
-            conn_ms = res.diagnostics["connectivity_runtime_seconds"] * 1e3
-            rep_links_list.append(res.diagnostics["forest_replacement_links"])
-            rep_probes_list.append(res.diagnostics["forest_replacement_probes"])
         else:
             if idx not in eval_indices:
                 continue
